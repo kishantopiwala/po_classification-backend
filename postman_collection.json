@@ -217,7 +217,7 @@
         "url": "{{base_url}}/api/v1/po-chat",
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"message\": \"Find Honeycrisp bags ordered in April 2024\"\n}",
+          "raw": "{\n  \"message\": \"Find Honeycrisp bags ordered in April 2024\",\n  \"filters\": {\n    \"date_from\": \"2024-04-01\",\n    \"date_before\": \"2024-05-01\"\n  }\n}",
           "options": {
             "raw": {
               "language": "json"

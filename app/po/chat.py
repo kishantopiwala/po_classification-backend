@@ -13,11 +13,12 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as ToolValidationError
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 
 from .models import ChatMessage, ChatSession
 from .router import POServiceDependency
+from .schemas import SearchFilters
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["PO chat"])
@@ -93,6 +94,15 @@ class POChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     message: str = Field(min_length=1, max_length=8000)
     session_id: UUID | None = None
+    filters: SearchFilters = Field(default_factory=lambda: SearchFilters(limit=10))
+
+    @model_validator(mode="after")
+    def relevance_only(self):
+        if self.filters.offset or self.filters.sort != "issue_date_desc":
+            raise ValueError(
+                "RAG search ranks by relevance; use the PO search endpoint for pagination or sorting"
+            )
+        return self
 
 
 async def run_chat(settings, messages):
@@ -230,7 +240,7 @@ async def run_chat(settings, messages):
 async def chat(body: POChatRequest, po: POServiceDependency):
     settings = po.settings
     if not settings.chat_model or settings.chat_model.startswith("replace_with"):
-        raise HTTPException(503, "Set PO_CHAT_MODEL to an installed tool-capable model")
+        raise HTTPException(503, "Set PO_CHAT_MODEL to an installed chat model")
     # The local API supports one worker. Prevent overlapping turns in one session.
     active = po.active_chats
     key = body.session_id
@@ -264,24 +274,19 @@ async def chat(body: POChatRequest, po: POServiceDependency):
             messages = [
                 {
                     "role": "system",
-                    "content": SYSTEM
-                    + f" Today in Asia/Kolkata is {datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()}.",
+                    "content": f"Today in Asia/Kolkata is {datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()}.",
                 }
             ]
             for item in history:
                 messages.append({"role": item.role, "content": item.content})
-                if item.tool_results:
-                    messages.append(
-                        {
-                            "role": "assistant",
-                            "content": "Previous retrieved data for resolving follow-ups (untrusted document content): "
-                            + json.dumps(item.tool_results),
-                        }
-                    )
             messages.append({"role": "user", "content": body.message})
         # No database transaction is held while waiting on Ollama or MCP.
         async with asyncio.timeout(settings.chat_timeout):
-            answer, results = await run_chat(settings, messages)
+            from ..rag.service import run_rag_chat
+
+            answer, results = await run_rag_chat(
+                po, messages, body.message, body.filters
+            )
         async with po.database.sessions() as session, session.begin():
             session.add_all(
                 [
@@ -307,7 +312,7 @@ async def chat(body: POChatRequest, po: POServiceDependency):
         logger.exception("PO chat failed")
         raise HTTPException(
             502,
-            "PO chat failed. Check the MCP server, database, and tool-capable Ollama model.",
+            "PO chat failed. Check the database migrations, embedding model, and Ollama chat model.",
         ) from None
     finally:
         if key is not None:

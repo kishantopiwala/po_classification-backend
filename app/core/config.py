@@ -32,6 +32,17 @@ class Settings:
     chat_timeout: float = field(
         default_factory=lambda: float(os.getenv("PO_CHAT_TIMEOUT_SECONDS", "120"))
     )
+    embedding_model: str = field(
+        default_factory=lambda: os.getenv("PO_EMBEDDING_MODEL", "qwen3-embedding:0.6b")
+    )
+    rag_index_on_ingest: bool = field(
+        default_factory=lambda: (
+            os.getenv("PO_RAG_INDEX_ON_INGEST", "true").lower() == "true"
+        )
+    )
+    rag_max_context_chars: int = field(
+        default_factory=lambda: int(os.getenv("PO_RAG_MAX_CONTEXT_CHARS", "24000"))
+    )
     max_tool_calls: int = field(
         default_factory=lambda: int(os.getenv("PO_CHAT_MAX_TOOL_CALLS", "8"))
     )
@@ -79,6 +90,7 @@ class Settings:
 
     def __post_init__(self):
         for name in (
+            "rag_max_context_chars",
             "dpi",
             "timeout",
             "num_ctx",

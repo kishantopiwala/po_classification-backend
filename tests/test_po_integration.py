@@ -72,6 +72,7 @@ class POIntegrationTests(unittest.IsolatedAsyncioTestCase):
             upload_dir=self.root / "uploads",
             chat_model="fixture-tools",
             chat_timeout=10,
+            rag_index_on_ingest=False,
         )
         self.db = Database(URL)
         self.po = POService(self.db, self.settings)
@@ -418,57 +419,127 @@ class POIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertTrue(unknown.isError)
 
-    async def test_chat_tool_loop_context_and_limit(self):
+    async def test_rag_ingestion_indexing_and_failure_rollback(self):
+        from unittest.mock import AsyncMock, patch
+
+        from backend.app.rag.models import SearchEmbedding
+        from backend.app.rag.service import index_orders, retrieve
+        from sqlalchemy.orm import selectinload
+
+        self.po.settings = replace(self.settings, rag_index_on_ingest=True)
+        vectors = [[1.0] + [0.0] * 1023] * 2
+        with patch(
+            "backend.app.rag.service.embed", new=AsyncMock(return_value=vectors)
+        ) as embedding:
+            _, _, document_id = await self.ingest()
+            embedding.assert_awaited_once()
+        async with self.db.sessions() as session, session.begin():
+            orders = list(
+                (
+                    await session.scalars(
+                        select(PurchaseOrder)
+                        .options(selectinload(PurchaseOrder.items))
+                        .where(PurchaseOrder.document_id == document_id)
+                    )
+                ).all()
+            )
+            with patch("backend.app.rag.service.embed", new=AsyncMock()) as embedding:
+                self.assertEqual(await index_orders(session, self.settings, orders), 0)
+                embedding.assert_not_awaited()
+            self.assertEqual(
+                len(
+                    (
+                        await session.scalars(
+                            select(SearchEmbedding).where(
+                                SearchEmbedding.po_id == orders[0].id
+                            )
+                        )
+                    ).all()
+                ),
+                2,
+            )
+        matches = await retrieve(
+            self.po,
+            "00123",
+            vectors[0],
+            SearchFilters(customer_name=self.marker, item_number="00123"),
+        )
+        self.assertEqual(matches["retrieved_count"], 1)
+        self.assertEqual(matches["results"][0]["line_item"]["item_number"], "00123")
+        self.assertEqual(matches["results"][0]["line_item"]["unit_cost"], "37.900000")
+        for filters in (
+            SearchFilters(customer_name=self.marker, date_before="2024-04-01"),
+            SearchFilters(customer_name=self.marker, item_number="missing"),
+        ):
+            self.assertEqual(
+                (await retrieve(self.po, "bags", vectors[0], filters))[
+                    "retrieved_count"
+                ],
+                0,
+            )
+        original_files = set(self.settings.document_storage_dir.iterdir())
+        with (
+            patch(
+                "backend.app.rag.service.embed",
+                new=AsyncMock(side_effect=ValueError("embedding failed")),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            await self.ingest(po_number="FAILED")
+        self.assertEqual(
+            set(self.settings.document_storage_dir.iterdir()), original_files
+        )
+        self.assertEqual(
+            (await self.po.search(SearchFilters(customer_name=self.marker)))["total"], 1
+        )
+
+    async def test_rag_chat_two_calls_history_and_failure(self):
+        from unittest.mock import AsyncMock, patch
+
+        from backend.app.rag.service import index_orders
+
         await self.ingest()
+        async with self.db.sessions() as session, session.begin():
+            from sqlalchemy.orm import selectinload
+
+            orders = list(
+                (
+                    await session.scalars(
+                        select(PurchaseOrder)
+                        .options(selectinload(PurchaseOrder.items))
+                        .where(PurchaseOrder.customer_name == self.marker)
+                    )
+                ).all()
+            )
+            with patch(
+                "backend.app.rag.service.embed",
+                new=AsyncMock(return_value=[[1.0] + [0.0] * 1023] * 2),
+            ):
+                await index_orders(session, self.settings, orders)
         fixture = FastAPI()
         calls = []
-        mode = {"loop": False}
+        mode = {"fail": False}
 
-        @fixture.post("/api/show")
-        async def show():
-            return {"capabilities": ["tools"]}
+        @fixture.post("/api/embed")
+        async def embedding(request: Request):
+            calls.append(("embed", await request.json()))
+            return {"embeddings": [[1.0] + [0.0] * 1023]}
 
         @fixture.post("/api/chat")
-        async def chat(request: Request):
+        async def generation(request: Request):
             body = await request.json()
-            calls.append(body)
-            if body["messages"][-1]["role"] == "tool" and not mode["loop"]:
-                return {
-                    "done": True,
-                    "message": {
-                        "role": "assistant",
-                        "content": "Found PO 0001983 with Honeycrisp bags.",
-                    },
-                }
+            calls.append(("chat", body))
             return {
                 "done": True,
+                "done_reason": "length" if mode["fail"] else "stop",
                 "message": {
                     "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "function": {
-                                "name": "search_po_items",
-                                "arguments": {
-                                    "filters": {"customer_name": self.marker}
-                                },
-                            }
-                        }
-                    ],
+                    "content": "Found PO 0001983 with Honeycrisp bags.",
                 },
             }
 
-        async with (
-            serve(create_mcp(self.settings, self.po).streamable_http_app()) as mcp_url,
-            serve(fixture) as ollama_url,
-        ):
-            settings = replace(
-                self.settings,
-                mcp_server_url=mcp_url + "/mcp",
-                host=ollama_url,
-                max_tool_calls=2,
-            )
-            app = create_app(settings)
+        async with serve(fixture) as ollama_url:
+            app = create_app(replace(self.settings, host=ollama_url))
             async with (
                 app.router.lifespan_context(app),
                 httpx.AsyncClient(
@@ -476,21 +547,38 @@ class POIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ) as client,
             ):
                 response = await client.post(
-                    "/api/v1/po-chat", json={"message": "Find Honeycrisp"}
+                    "/api/v1/po-chat",
+                    json={
+                        "message": "Find Honeycrisp",
+                        "filters": {
+                            "customer_name": self.marker,
+                            "item_number": "00123",
+                        },
+                    },
                 )
                 self.assertEqual(response.status_code, 200, response.text)
                 result = response.json()
                 sid = UUID(result["session_id"])
                 self.session_ids.append(sid)
-                self.assertEqual(result["tool_results"][0]["data"]["total"], 1)
-                self.assertEqual(len(calls[0]["tools"]), 4)
+                self.assertEqual([name for name, _ in calls], ["embed", "chat"])
+                self.assertEqual(
+                    result["tool_results"][0]["data"]["retrieved_count"], 1
+                )
+                self.assertNotIn("tools", calls[1][1])
                 followup = await client.post(
                     "/api/v1/po-chat",
-                    json={"session_id": str(sid), "message": "Show its price"},
+                    json={
+                        "session_id": str(sid),
+                        "message": "Show its price",
+                        "filters": {"customer_name": self.marker},
+                    },
                 )
                 self.assertEqual(followup.status_code, 200, followup.text)
                 self.assertTrue(
-                    any("0001983" in m.get("content", "") for m in calls[2]["messages"])
+                    any(
+                        "0001983" in m.get("content", "")
+                        for m in calls[3][1]["messages"]
+                    )
                 )
                 self.assertEqual(
                     (
@@ -501,12 +589,13 @@ class POIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     ).status_code,
                     404,
                 )
-                mode["loop"] = True
+                mode["fail"] = True
                 failure = await client.post(
                     "/api/v1/po-chat",
-                    json={"session_id": str(sid), "message": "Loop"},
+                    json={"session_id": str(sid), "message": "Find bags"},
                 )
                 self.assertEqual(failure.status_code, 502)
+                self.assertEqual(len(calls), 6)
                 async with self.db.sessions() as session:
                     messages = (
                         await session.scalars(

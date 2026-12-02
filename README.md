@@ -174,12 +174,11 @@ runs Uvicorn over real HTTP, disconnects/reconnects the event stream, checks
 heartbeats and final JSON, and verifies upload cleanup. No downloaded model is
 required for these checks.
 
-## Persistent POs and MCP chat
+## Persistent POs, search and chat
 
 The backend now supports PostgreSQL storage using async SQLAlchemy/asyncpg,
 Alembic migrations, and read-only MCP tools mounted in the same FastAPI server.
-The chat backend acts
-as an MCP client and sends tool definitions and tool results to Ollama.
+PO chat retrieves PO headers and line items from PostgreSQL and sends the results to Ollama. The MCP tools also support structured queries and reports.
 
 ### Setup
 
@@ -192,7 +191,8 @@ using `.env.example`:
 - `DOCUMENT_STORAGE_DIR`: persistent PDF directory. Relative paths resolve from
   `backend/`, regardless of the current working directory. Back up this directory
   together with the database.
-- `PO_CHAT_MODEL`: an installed Ollama model reporting `tools` capability.
+- `PO_CHAT_MODEL` selects the Ollama model for generating answers.
+- `PO_EMBEDDING_MODEL` selects a 1,024-dimensional embedding model and defaults to `qwen3-embedding:0.6b`.
   `OLLAMA_MODEL` continues to select the PDF vision model. Both use `OLLAMA_HOST`.
 - `MCP_PATH`: defaults to `/mcp`, served on the API's port 8000.
 - `MCP_SERVER_URL`: defaults to `http://127.0.0.1:8000/mcp`. Update existing
@@ -200,10 +200,12 @@ using `.env.example`:
   path, update this URL to match. `MCP_HOST` and `MCP_PORT` only apply to the
   optional standalone MCP entry point.
 
-Apply migrations explicitly, then start one backend process:
+Install pgvector on the PostgreSQL server and pull the embedding model on the configured Ollama host. The migration enables the extension, which requires database permission. Run the backfill once for existing orders and after changing embedding models. Unchanged rows are skipped.
 
 ```bash
+ollama pull qwen3-embedding:0.6b
 uv run alembic upgrade head
+uv run python backfill_embeddings.py
 uv run uvicorn app.main:app --env-file .env --host 127.0.0.1 --port 8000 --workers 1
 ```
 
@@ -250,13 +252,16 @@ curl 'http://127.0.0.1:8000/api/v1/purchase-orders?item_query=Honeycrisp&date_fr
 
 curl -X POST http://127.0.0.1:8000/api/v1/po-chat \
   -H 'Content-Type: application/json' \
-  -d '{"message":"Find Honeycrisp bags ordered in April 2024"}'
+  -d '{"message":"Find Honeycrisp bags", "filters":{"date_from":"2024-04-01","date_before":"2024-05-01"}}'
 ```
+
+Each successful PO chat embeds the question once, combines cosine similarity, keyword matches and exact identifiers in PostgreSQL, and calls the answer model once. Pass exact conditions such as dates, item numbers and price ranges in `filters`. Chat returns ranked candidates. Use the structured search and summary tools for exhaustive reports and totals.
+
+New PDF uploads and folder imports index their POs and line items during ingestion. An embedding failure rolls back that import. For offline imports set `PO_RAG_INDEX_ON_INGEST=false`, then run the backfill when Ollama is available.
 
 PO chat returns `session_id`, `answer`, and `tool_results`, including structured
 rows and source URLs. Send the returned `session_id` with the next `message` for
-follow-ups. The last 20 stored messages and their retrieved context are supplied
-to the model. Failed turns are not recorded; starting a new conversation can
+follow-ups. The answer model receives recent chat history and evidence for the current question. Failed turns are not recorded; starting a new conversation can
 leave an empty session if inference fails. Overlapping turns for an existing
 session return `409` within the supported single-worker deployment.
 
@@ -268,7 +273,7 @@ Endpoints:
 | `POST /api/v1/purchase-orders/search` | Same search using a JSON filter body |
 | `GET /api/v1/purchase-orders/{id}` | Header, line items and source URL |
 | `GET /api/v1/documents/{id}/download` | Original stored PDF |
-| `POST /api/v1/po-chat` | MCP-backed PO chat |
+| `POST /api/v1/po-chat` | Hybrid PO and product search with a grounded answer |
 
 MCP tools: `search_purchase_orders`, `get_purchase_order`, `search_po_items`,
 and `summarize_purchase_orders`. Search tools accept a `filters` object;
@@ -303,9 +308,7 @@ The extraction queue and SSE replay remain in memory: process restarts lose
 pending jobs and event history, while committed POs and chat remain available.
 A forced crash during file copy/commit may leave an orphan source file; file and
 DB storage do not form one atomic transaction. There is no retention/deletion
-policy for persistent documents or conversations yet. Chat timeouts and tool-call
-limits are configurable. Real model tool-calling quality depends on the selected
-installed model.
+policy for persistent documents or conversations yet. The chat timeout is configurable.
 
 ### Database and MCP integration tests
 

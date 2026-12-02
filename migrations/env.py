@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.po.models import Base
+from app.rag.models import SearchEmbedding  # noqa: F401
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 target_metadata = Base.metadata

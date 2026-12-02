@@ -78,6 +78,7 @@ def conditions(filters, *, items=False):
         clauses.append(
             select(POLineItem.id)
             .where(POLineItem.po_id == po.id, *item_clauses)
+            .correlate(PurchaseOrder)
             .exists()
         )
     return clauses
@@ -142,6 +143,19 @@ class POService:
                     ]
                     session.add(po)
                 await session.flush()
+                if self.settings.rag_index_on_ingest:
+                    from ..rag.service import index_orders
+
+                    orders = list(
+                        (
+                            await session.scalars(
+                                select(PurchaseOrder)
+                                .options(selectinload(PurchaseOrder.items))
+                                .where(PurchaseOrder.document_id == doc.id)
+                            )
+                        ).all()
+                    )
+                    await index_orders(session, self.settings, orders)
                 document_id = str(doc.id)
             return document_id
         except BaseException:
